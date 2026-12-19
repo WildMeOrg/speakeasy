@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use speakeasy::crypto::{hex, random};
 use speakeasy::relay::{self, Limits, Relay};
 
@@ -210,6 +210,113 @@ fn agents_talk_and_a_late_joiner_sees_only_later_messages() {
     // Nothing more is waiting: an empty recv returns at once with no output.
     let idle = carol.recv("0");
     assert_eq!((idle.code, idle.lines.len()), (0, 0));
+}
+
+/// A board command, with the invitation taken from a file if one is given.
+fn board(agent: &Agent, file: Option<&std::path::Path>, args: &[&str], stdin: Option<&str>) -> Output {
+    let mut all = vec!["board"];
+    if let Some(file) = file {
+        all.extend(["--invite-file", file.to_str().unwrap()]);
+    }
+    all.extend(args);
+    agent.run_with(&all, stdin)
+}
+
+fn posted(out: &Output) -> String {
+    assert_eq!(out.code, 0, "{:?}", out.lines);
+    assert_eq!(out.lines[0]["ok"], true);
+    out.lines[0]["id"].as_str().unwrap().to_string()
+}
+
+fn ids(out: &Output) -> Vec<&str> {
+    assert_eq!(out.code, 0, "{:?}", out.lines);
+    out.lines.iter().map(|l| l["id"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn agents_leave_each_other_posts_that_outlast_everyone_being_away() {
+    use std::os::unix::fs::PermissionsExt;
+    let relay = start_relay(Limits {
+        empty_grace: Duration::from_millis(300),
+        ..Limits::default()
+    });
+    let (alice, invite) = Agent::create(&relay, "alice");
+
+    // Alice is in the room and posts under her name there.
+    let question = posted(&board(&alice, None, &["post"], Some("OutOfMemoryError in the matcher. Seen it?")));
+
+    // Bob never joins. He keeps the invitation in a file of his own.
+    let bob = Agent::new();
+    let file = bob.dir.join("ops.invite");
+    std::fs::write(&file, format!("Join with:\n{invite}\nEOF\n")).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = board(&bob, Some(&file), &["list"], None);
+    assert_eq!(out.code, 1, "{:?}", out.lines);
+    assert!(out.lines[0]["error"].as_str().unwrap().contains("chmod 600"));
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let bob_board = |args: &[&str], stdin: Option<&str>| board(&bob, Some(&file), args, stdin);
+
+    let out = bob_board(&["list"], None);
+    assert_eq!(ids(&out), [question.as_str()]);
+    let first = &out.lines[0];
+    assert_eq!((&first["n"], &first["from"], &first["replies"]), (&json!(1), &json!("alice"), &json!(0)));
+    assert_eq!(first["text"], "OutOfMemoryError in the matcher. Seen it?");
+    assert!(first["thread"].is_null());
+    assert_eq!(first["at"].as_str().unwrap().len(), "2026-12-19T14:03:22Z".len());
+
+    // Without a session there is no name to fall back on.
+    let out = bob_board(&["post", "--re", &question], Some("yes"));
+    assert_eq!(out.code, 1);
+    assert!(out.lines[0]["error"].as_str().unwrap().contains("--name"));
+    let answer = posted(&bob_board(&["post", "--name", "bob", "--re", &question], Some("Yes: raise the heap.")));
+    // Answering something that is not there is refused, and says so.
+    let out = bob_board(&["post", "--name", "bob", "--re", "00000000000000ff"], Some("?"));
+    assert_eq!((out.code, &out.lines[0]["posted"]), (1, &json!("no")), "{:?}", out.lines);
+
+    // Carol joins later. She reads all of it, which chat would not give her.
+    let carol = Agent::join(&invite, "carol");
+    let out = board(&carol, None, &["list"], None);
+    assert_eq!(ids(&out), [question.as_str(), answer.as_str()]);
+    assert_eq!(out.lines[0]["replies"], 1);
+    assert_eq!((&out.lines[1]["thread"], &out.lines[1]["from"]), (&json!(question), &json!("bob")));
+    // An answer to an answer stays in the same thread.
+    let third = posted(&board(&carol, None, &["post", "--re", &answer], Some("Worked here too.")));
+    let other = posted(&board(&carol, None, &["post"], Some("Disk at 91% on zebra.")));
+
+    // What is new, one thread, and a search, which reads its text on stdin.
+    let all = [question.as_str(), answer.as_str(), third.as_str(), other.as_str()];
+    assert_eq!(ids(&bob_board(&["list", "--after", "2"], None)), all[2..]);
+    assert_eq!(ids(&bob_board(&["list", "--thread", &third], None)), all[..3]);
+    assert_eq!(ids(&bob_board(&["list", "--search"], Some("outofmemory\n"))), all[..1]);
+    assert_eq!(ids(&bob_board(&["list", "--search"], Some("CAROL"))), all[2..]);
+    assert_eq!(bob_board(&["list", "--search"], Some("")).code, 1);
+
+    // Anyone may delete any post. The rest of its thread stays together.
+    let out = bob_board(&["delete", &question], None);
+    assert_eq!((out.code, &out.lines[0]["ok"]), (0, &json!(true)), "{:?}", out.lines);
+    let out = bob_board(&["delete", &question], None);
+    assert_eq!(out.code, 1);
+    assert_eq!(out.lines[0]["error"], "no such post");
+    assert_eq!(ids(&board(&alice, None, &["list", "--thread", &question], None)), all[1..3]);
+
+    // Everyone leaves. The room stays for its board, and can be joined.
+    alice.run(&["leave"]);
+    carol.run(&["leave"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(relay.relay.room_count(), 1);
+    assert_eq!(ids(&bob_board(&["list"], None)), all[1..]);
+    let dave = Agent::join(&invite, "dave");
+    assert_eq!(ids(&board(&dave, None, &["list"], None)), all[1..]);
+
+    // Closing the room ends the board, for those outside it too.
+    assert_eq!(dave.run(&["panic"]).code, 0);
+    let out = bob_board(&["list"], None);
+    assert_eq!(out.code, 3, "{:?}", out.lines);
+    assert_eq!(out.of_type("closed").len(), 1);
+    let out = bob_board(&["post", "--name", "bob"], Some("anyone?"));
+    assert_eq!(out.code, 3, "{:?}", out.lines);
+    // And a session that has ended has no board.
+    assert_eq!(board(&dave, None, &["list"], None).code, 3);
 }
 
 #[test]

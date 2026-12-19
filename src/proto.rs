@@ -34,6 +34,22 @@ pub enum ToRelay {
     Close {
         room: Uuid,
     },
+    /// The three board operations. Like `close`, each is proven with the
+    /// invitation key, takes no seat, and gets one answer. What is signed
+    /// covers the request, so it cannot be changed under the signature.
+    /// `id` is 16 lowercase hex characters chosen by the poster.
+    BoardPost {
+        room: Uuid,
+        id: String,
+        data: String,
+    },
+    BoardList {
+        room: Uuid,
+    },
+    BoardDelete {
+        room: Uuid,
+        id: String,
+    },
     // --- answers to the challenge ---
     CreateFin {
         verifier: String,
@@ -66,6 +82,15 @@ pub enum ToRelay {
     Panic,
 }
 
+/// A post as the relay holds it: `n` is its place in the order the relay
+/// accepted posts, counted from 1 and never reused. `data` is opaque.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Post {
+    pub n: u64,
+    pub id: String,
+    pub data: String,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum FromRelay {
@@ -94,6 +119,14 @@ pub enum FromRelay {
         last_commit: u64,
         group_info: String,
     },
+    BoardPosted {
+        n: u64,
+    },
+    /// The whole board, oldest first.
+    Board {
+        posts: Vec<Post>,
+    },
+    BoardDeleted,
     /// The room is closed, or never existed. Terminal.
     Closed,
     /// Resume failed: the needed frames are no longer buffered.

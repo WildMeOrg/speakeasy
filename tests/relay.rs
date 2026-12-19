@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
-use speakeasy::crypto::{RoomKeys, b64, random, sign, transcript, unb64};
+use speakeasy::crypto::{RoomKeys, b64, post_digest, random, sign, transcript, unb64};
 use speakeasy::proto::{FromRelay, Kind, ToRelay};
 use speakeasy::relay::{self, Limits, Relay};
 use tokio::net::TcpStream;
@@ -649,4 +649,250 @@ async fn a_room_still_being_created_is_not_reported_closed() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let answer = close_with(&url, room, &keys.invite_key, "close").await;
     assert!(matches!(answer, FromRelay::Closed), "got {answer:?}");
+}
+
+// ------------------------------------------------------------------- board
+
+const P1: &str = "00000000000000a1";
+const P2: &str = "00000000000000a2";
+const P3: &str = "00000000000000a3";
+
+/// One board request, with the challenge signed by `signer` as if it were
+/// for operation `op` over `bound`. Returns the relay's answer.
+async fn board_signing(
+    url: &str,
+    signer: &SigningKey,
+    first: ToRelay,
+    op: &str,
+    bound: &[u8],
+) -> FromRelay {
+    let room = match &first {
+        ToRelay::BoardPost { room, .. }
+        | ToRelay::BoardList { room }
+        | ToRelay::BoardDelete { room, .. } => *room,
+        other => panic!("not a board request: {other:?}"),
+    };
+    let mut c = Client {
+        ws: Client::open(url).await,
+        session: SigningKey::from_bytes(&random()),
+    };
+    c.send(first).await;
+    let nonce = match c.recv().await {
+        Some(FromRelay::Challenge { nonce, .. }) => nonce,
+        Some(other) => return other,
+        None => panic!("connection ended"),
+    };
+    let t = transcript(op, &room, &unb64(&nonce).unwrap(), bound, 0);
+    c.send(ToRelay::Auth { sig: sign(signer, &t) }).await;
+    let answer = c.recv().await.expect("no answer to auth");
+    // One answer, and then the relay hangs up.
+    assert!(c.recv().await.is_none());
+    answer
+}
+
+async fn post(url: &str, keys: &RoomKeys, id: &str, data: &str) -> FromRelay {
+    let first = ToRelay::BoardPost {
+        room: keys.room,
+        id: id.into(),
+        data: data.into(),
+    };
+    board_signing(url, &keys.invite_key, first, "board_post", &post_digest(id, data)).await
+}
+
+/// The board as `(n, id, data)`, or the relay's refusal.
+async fn list(url: &str, keys: &RoomKeys) -> Result<Vec<(u64, String, String)>, FromRelay> {
+    let first = ToRelay::BoardList { room: keys.room };
+    match board_signing(url, &keys.invite_key, first, "board_list", &[]).await {
+        FromRelay::Board { posts } => Ok(posts.into_iter().map(|p| (p.n, p.id, p.data)).collect()),
+        other => Err(other),
+    }
+}
+
+async fn delete(url: &str, keys: &RoomKeys, id: &str) -> FromRelay {
+    let first = ToRelay::BoardDelete {
+        room: keys.room,
+        id: id.into(),
+    };
+    board_signing(url, &keys.invite_key, first, "board_delete", id.as_bytes()).await
+}
+
+fn refused(answer: &FromRelay, why: &str) -> bool {
+    matches!(answer, FromRelay::Error { msg } if msg.contains(why))
+}
+
+#[tokio::test]
+async fn posts_are_kept_in_order_and_deleted_by_id_until_the_room_closes() {
+    let (relay, url) = start(Limits::default()).await;
+    let (mut creator, keys) = create(&url).await;
+    assert_eq!(list(&url, &keys).await.unwrap(), []);
+
+    for (i, id) in [P1, P2, P3].into_iter().enumerate() {
+        let answer = post(&url, &keys, id, &format!("post-{i}")).await;
+        assert!(matches!(answer, FromRelay::BoardPosted { n } if n == i as u64 + 1), "{answer:?}");
+    }
+    // A retry of a post that got through is recognisable as one.
+    assert!(refused(&post(&url, &keys, P2, "again").await, "duplicate"));
+
+    assert!(matches!(delete(&url, &keys, P2).await, FromRelay::BoardDeleted));
+    assert!(refused(&delete(&url, &keys, P2).await, "no such post"));
+    let board = list(&url, &keys).await.unwrap();
+    assert_eq!(board, [(1, P1.into(), "post-0".into()), (3, P3.into(), "post-2".into())]);
+    // Numbers are never used twice.
+    assert!(matches!(post(&url, &keys, P2, "back").await, FromRelay::BoardPosted { n: 4 }));
+
+    // Ids have one shape.
+    for bad in ["", "a1", "00000000000000A1", "00000000000000a1ff"] {
+        assert!(refused(&post(&url, &keys, bad, "x").await, "bad post id"), "{bad:?}");
+        assert!(refused(&delete(&url, &keys, bad).await, "bad post id"), "{bad:?}");
+    }
+
+    // The board takes no seat and does not show up in the room.
+    creator.submit("m1", Kind::App, 0).await;
+    assert_eq!(creator.frame().await, (1, "m1".into()));
+
+    // Closing the room takes the board with it.
+    creator.send(ToRelay::Panic).await;
+    assert!(matches!(creator.recv().await, Some(FromRelay::Closed)));
+    assert!(matches!(list(&url, &keys).await, Err(FromRelay::Closed)));
+    assert!(matches!(post(&url, &keys, P1, "late").await, FromRelay::Closed));
+    assert_eq!(relay.room_count(), 0);
+}
+
+#[tokio::test]
+async fn only_the_invitation_works_the_board_and_a_signature_covers_its_request() {
+    let (_relay, url) = start(Limits::default()).await;
+    let (_creator, keys) = create(&url).await;
+    assert!(matches!(post(&url, &keys, P1, "real").await, FromRelay::BoardPosted { n: 1 }));
+    let room = keys.room;
+    let key = &keys.invite_key;
+    let stranger = SigningKey::from_bytes(&random());
+    let post_req = |id: &str, data: &str| ToRelay::BoardPost {
+        room,
+        id: id.into(),
+        data: data.into(),
+    };
+    let delete_req = |id: &str| ToRelay::BoardDelete { room, id: id.into() };
+    let list_req = || ToRelay::BoardList { room };
+    let digest = post_digest(P2, "mine");
+
+    let refusals = [
+        // A stranger, for each operation.
+        board_signing(&url, &stranger, post_req(P2, "mine"), "board_post", &digest).await,
+        board_signing(&url, &stranger, list_req(), "board_list", &[]).await,
+        board_signing(&url, &stranger, delete_req(P1), "board_delete", P1.as_bytes()).await,
+        // The right key, signing for another operation.
+        board_signing(&url, key, list_req(), "attach", &[]).await,
+        board_signing(&url, key, list_req(), "close", &[]).await,
+        board_signing(&url, key, delete_req(P1), "board_list", &[]).await,
+        board_signing(&url, key, post_req(P2, "mine"), "board_delete", P2.as_bytes()).await,
+        // The right key and operation, signed over a different request.
+        board_signing(&url, key, post_req(P2, "swapped"), "board_post", &digest).await,
+        board_signing(&url, key, post_req(P3, "mine"), "board_post", &digest).await,
+        board_signing(&url, key, delete_req(P1), "board_delete", P2.as_bytes()).await,
+    ];
+    for (i, answer) in refusals.iter().enumerate() {
+        assert!(refused(answer, "bad signature"), "case {i}: {answer:?}");
+    }
+    assert_eq!(list(&url, &keys).await.unwrap(), [(1, P1.into(), "real".into())]);
+
+    // A board signature does not open the room either.
+    let (_, answer) = attach_signing(&url, room, key, "board_list").await;
+    assert!(matches!(answer, FromRelay::Error { .. }), "got {answer:?}");
+
+    // No such room: the same answer as a closed one.
+    let nowhere = RoomKeys::derive(&Uuid::new_v4(), &random());
+    assert!(matches!(list(&url, &nowhere).await, Err(FromRelay::Closed)));
+}
+
+#[tokio::test]
+async fn boards_are_capped_per_post_per_room_and_across_the_relay() {
+    let (_relay, url) = start(Limits {
+        board_posts: 2,
+        board_post_bytes: 100,
+        board_bytes: 16 * 2 + 150,
+        board_total_bytes: 16 * 3 + 200,
+        ..Limits::default()
+    })
+    .await;
+    let (_a, keys) = create(&url).await;
+    let big = "x".repeat(100);
+    assert!(refused(&post(&url, &keys, P1, &"x".repeat(101)).await, "too large"));
+
+    // Bytes in one room.
+    assert!(matches!(post(&url, &keys, P1, &big).await, FromRelay::BoardPosted { .. }));
+    assert!(refused(&post(&url, &keys, P2, &big).await, "board is full"));
+    assert!(matches!(post(&url, &keys, P2, "small").await, FromRelay::BoardPosted { .. }));
+    // Posts in one room.
+    assert!(refused(&post(&url, &keys, P3, "x").await, "board is full"));
+    // Deleting makes room.
+    assert!(matches!(delete(&url, &keys, P2).await, FromRelay::BoardDeleted));
+    assert!(matches!(post(&url, &keys, P3, "x").await, FromRelay::BoardPosted { .. }));
+
+    // Bytes across rooms: 133 are held, so 100 more do not fit in 248.
+    let (mut b, other) = create(&url).await;
+    assert!(refused(&post(&url, &other, P1, &big).await, "out of board space"));
+    assert!(matches!(post(&url, &other, P1, &"x".repeat(60)).await, FromRelay::BoardPosted { .. }));
+    // Closing a room gives its share back.
+    let (_c, third) = create(&url).await;
+    assert!(refused(&post(&url, &third, P1, &"x".repeat(60)).await, "out of board space"));
+    b.send(ToRelay::Panic).await;
+    assert!(matches!(b.recv().await, Some(FromRelay::Closed)));
+    assert!(matches!(post(&url, &third, P1, &"x".repeat(60)).await, FromRelay::BoardPosted { .. }));
+}
+
+#[tokio::test]
+async fn a_room_with_posts_outlives_its_members_but_its_chat_does_not() {
+    let (relay, url) = start(Limits {
+        empty_grace: Duration::from_millis(100),
+        board_idle: Duration::from_millis(900),
+        ..Limits::default()
+    })
+    .await;
+    let (mut a, keys) = create(&url).await;
+    a.submit("m1", Kind::App, 0).await;
+    a.frame().await;
+    assert!(matches!(post(&url, &keys, P1, "still here").await, FromRelay::BoardPosted { .. }));
+    let session = a.session.clone();
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Well past the grace period, the room and its board are there.
+    assert_eq!(relay.room_count(), 1);
+    assert_eq!(list(&url, &keys).await.unwrap(), [(1, P1.into(), "still here".into())]);
+    // What was said in the room is not: the old session cannot come back
+    // for it, and a new member starts after it.
+    let (_, answer) = resume(&url, keys.room, &session, 0).await;
+    assert!(matches!(answer, FromRelay::Error { .. }), "got {answer:?}");
+    let (mut b, head) = attach(&url, &keys).await;
+    assert_eq!(head, 1);
+    b.submit("m2", Kind::App, 0).await;
+    assert_eq!(b.frame().await, (2, "m2".into()));
+    drop(b);
+
+    // Using the board counts as activity...
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(list(&url, &keys).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(relay.room_count(), 1);
+    // ...and without any, the room goes.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(relay.room_count(), 0);
+    assert!(matches!(list(&url, &keys).await, Err(FromRelay::Closed)));
+}
+
+#[tokio::test]
+async fn an_empty_room_whose_last_post_is_deleted_expires_like_any_other() {
+    let (relay, url) = start(Limits {
+        empty_grace: Duration::from_millis(100),
+        ..Limits::default()
+    })
+    .await;
+    let (a, keys) = create(&url).await;
+    assert!(matches!(post(&url, &keys, P1, "x").await, FromRelay::BoardPosted { .. }));
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(relay.room_count(), 1);
+    assert!(matches!(delete(&url, &keys, P1).await, FromRelay::BoardDeleted));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(relay.room_count(), 0);
 }
