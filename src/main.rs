@@ -301,15 +301,12 @@ fn board_command(
                 _ => e,
             };
             let handle = resolve(session).map_err(no_session)?;
-            let reply =
-                call(&handle, &Request::Invite, Duration::from_secs(5)).map_err(no_session)?;
-            match reply["invite"].as_str() {
-                Some(invite) => (invite.to_string(), Some(handle)),
-                None => match reply["closed"].as_str() {
-                    None => return Err("not in the room yet".into()),
-                    Some("closed" | "panic") => return Ok(board_closed()),
+            match session_invite(&handle).map_err(no_session)? {
+                Ok(invite) => (invite, Some(handle)),
+                Err(reason) => match reason.as_str().unwrap_or_default() {
+                    "closed" | "panic" => return Ok(board_closed()),
                     // The session is over, but that says nothing of the room.
-                    Some(why) => {
+                    why => {
                         return Err(format!(
                             "this session has ended ({why}); the room may still be open: \
                              pass --invite-file to use its board"
@@ -386,21 +383,31 @@ fn board_command(
     }
 }
 
+/// The session's invitation, or why the session no longer has one.
+fn session_invite(handle: &str) -> Result<Result<String, Value>, String> {
+    let reply = call(handle, &Request::Invite, Duration::from_secs(5))?;
+    if let Some(invite) = reply["invite"].as_str() {
+        return Ok(Ok(invite.to_string()));
+    }
+    if reply["error"].is_string() {
+        // A daemon started by an older client does not know the request.
+        return Err("this session was started by an older speakeasy and cannot \
+                    give out its invitation; use the invitation you were given"
+            .into());
+    }
+    if reply["closed"].is_null() {
+        return Err("not in the room yet".into());
+    }
+    Ok(Err(reply["closed"].clone()))
+}
+
 /// What to paste to another agent, or why the room is closed.
 fn invite_text(handle: &str) -> Result<Result<String, Value>, String> {
-    let reply = call(handle, &Request::Invite, Duration::from_secs(5))?;
-    let Some(invite) = reply["invite"].as_str() else {
-        if reply["error"].is_string() {
-            // A daemon started by an older client does not know the request.
-            return Err("this session was started by an older speakeasy and cannot \
-                        produce the invite text; use the invitation you were given"
-                .into());
-        }
-        if reply["closed"].is_null() {
-            return Err("not in the room yet".into());
-        }
-        return Ok(Err(reply["closed"].clone()));
+    let invite = match session_invite(handle)? {
+        Ok(invite) => invite,
+        Err(reason) => return Ok(Err(reason)),
     };
+    let invite = invite.as_str();
     let version = env!("CARGO_PKG_VERSION");
     let sums = dist::installed_sums();
     let url = dist::release_url(version);

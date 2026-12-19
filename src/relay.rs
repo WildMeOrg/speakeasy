@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::Router;
@@ -522,23 +522,22 @@ async fn seatless(
     Ok((room, transcript(op, &id, &nonce, bound, 0), sig))
 }
 
-/// Run a board operation under the room's lock, for a holder of the
-/// invitation only. Returns the answer.
-fn on_board(
-    room: &RoomHandle,
+/// The second half of a board request: the room, locked, for a holder of
+/// the invitation only. Counts as use of the board.
+fn on_board<'a>(
+    room: &'a RoomHandle,
     signed: &[u8],
     sig: &str,
-    f: impl FnOnce(&mut Room) -> FromRelay,
-) -> FromRelay {
+) -> Result<MutexGuard<'a, Room>, FromRelay> {
     let mut r = room.state.lock().unwrap();
     if r.closed {
-        return FromRelay::Closed;
+        return Err(FromRelay::Closed);
     }
     if !verify(&r.verifier, signed, sig) {
-        return err("bad signature");
+        return Err(err("bad signature"));
     }
     r.board_touched = Instant::now();
-    f(&mut r)
+    Ok(r)
 }
 
 /// Authenticate and take a seat. Returns the seat with the reply to send.
@@ -743,37 +742,32 @@ async fn handshake(
             }
             let digest = post_digest(&post, &data);
             let (room, t, sig) = seatless(relay, conn, id, "board_post", &digest).await?;
-            Err(on_board(&room, &t, &sig, |r| {
-                let limits = &relay.limits;
-                let size = post.len() + data.len();
-                if r.board.iter().any(|p| p.id == post) {
-                    return err("duplicate post id");
-                }
-                if r.board.len() >= limits.board_posts || r.board_bytes + size > limits.board_bytes
-                {
-                    return err("board is full: delete posts that are no longer needed");
-                }
-                let mut total = relay.board_total.lock().unwrap();
-                if *total + size > limits.board_total_bytes {
-                    return err("relay is out of board space");
-                }
-                *total += size;
-                r.board_bytes += size;
-                r.board_head += 1;
-                let n = r.board_head;
-                r.board.push(Post { n, id: post, data });
-                FromRelay::BoardPosted { n }
-            }))
+            let mut r = on_board(&room, &t, &sig)?;
+            let limits = &relay.limits;
+            let size = post.len() + data.len();
+            if r.board.iter().any(|p| p.id == post) {
+                return Err(err("duplicate post id"));
+            }
+            if r.board.len() >= limits.board_posts || r.board_bytes + size > limits.board_bytes {
+                return Err(err("board is full: delete posts that are no longer needed"));
+            }
+            let mut total = relay.board_total.lock().unwrap();
+            if *total + size > limits.board_total_bytes {
+                return Err(err("relay is out of board space"));
+            }
+            *total += size;
+            r.board_bytes += size;
+            r.board_head += 1;
+            let n = r.board_head;
+            r.board.push(Post { n, id: post, data });
+            Err(FromRelay::BoardPosted { n })
         }
 
         ToRelay::BoardList { room: id } => {
             let (room, t, sig) = seatless(relay, conn, id, "board_list", &[]).await?;
             // Proven first: only a holder of the invitation waits for a
             // turn, and the board is copied only once it has one.
-            let proof = on_board(&room, &t, &sig, |_| FromRelay::BoardDeleted);
-            if !matches!(proof, FromRelay::BoardDeleted) {
-                return Err(proof);
-            }
+            drop(on_board(&room, &t, &sig)?);
             *listing = relay.listing.clone().acquire_owned().await.ok();
             let r = room.state.lock().unwrap();
             Err(match r.closed {
@@ -789,16 +783,15 @@ async fn handshake(
                 return Err(err("bad post id"));
             }
             let (room, t, sig) = seatless(relay, conn, id, "board_delete", post.as_bytes()).await?;
-            Err(on_board(&room, &t, &sig, |r| {
-                let Some(at) = r.board.iter().position(|p| p.id == post) else {
-                    return err("no such post");
-                };
-                let gone = r.board.remove(at);
-                let size = gone.id.len() + gone.data.len();
-                r.board_bytes -= size;
-                *relay.board_total.lock().unwrap() -= size;
-                FromRelay::BoardDeleted
-            }))
+            let mut r = on_board(&room, &t, &sig)?;
+            let Some(at) = r.board.iter().position(|p| p.id == post) else {
+                return Err(err("no such post"));
+            };
+            let gone = r.board.remove(at);
+            let size = gone.id.len() + gone.data.len();
+            r.board_bytes -= size;
+            *relay.board_total.lock().unwrap() -= size;
+            Err(FromRelay::BoardDeleted)
         }
 
         _ => Err(err("expected create, attach, resume, close or a board request")),
