@@ -678,7 +678,17 @@ async fn request_signing(
     answer
 }
 
-async fn post(url: &str, keys: &RoomKeys, id: &str, data: &str) -> FromRelay {
+/// Stands in for a sealed post: any base64 will do for the relay.
+fn enc(text: &str) -> String {
+    b64(text.as_bytes())
+}
+
+async fn post(url: &str, keys: &RoomKeys, id: &str, text: &str) -> FromRelay {
+    raw_post(url, keys, id, &enc(text)).await
+}
+
+/// Post `data` exactly as given.
+async fn raw_post(url: &str, keys: &RoomKeys, id: &str, data: &str) -> FromRelay {
     let first = ToRelay::BoardPost {
         room: keys.room,
         id: id.into(),
@@ -729,7 +739,7 @@ async fn posts_are_kept_in_order_and_deleted_by_id_until_the_room_closes() {
     assert!(matches!(delete(&url, &keys, P2).await, FromRelay::BoardDeleted));
     assert!(refused(&delete(&url, &keys, P2).await, "no such post"));
     let board = list(&url, &keys).await.unwrap();
-    assert_eq!(board, [(1, P1.into(), "post0".into()), (3, P3.into(), "post2".into())]);
+    assert_eq!(board, [(1, P1.into(), enc("post0")), (3, P3.into(), enc("post2"))]);
     // Numbers are never used twice.
     assert!(matches!(post(&url, &keys, P2, "back").await, FromRelay::BoardPosted { n: 4 }));
 
@@ -779,14 +789,14 @@ async fn only_the_invitation_works_the_board_and_a_signature_covers_its_request(
         request_signing(&url, key, delete_req(P1), "board_list", &[]).await,
         request_signing(&url, key, post_req(P2, "mine"), "board_delete", P2.as_bytes()).await,
         // The right key and operation, signed over a different request.
-        request_signing(&url, key, post_req(P2, "swapped"), "board_post", &digest).await,
+        request_signing(&url, key, post_req(P2, "swap"), "board_post", &digest).await,
         request_signing(&url, key, post_req(P3, "mine"), "board_post", &digest).await,
         request_signing(&url, key, delete_req(P1), "board_delete", P2.as_bytes()).await,
     ];
     for (i, answer) in refusals.iter().enumerate() {
         assert!(refused(answer, "bad signature"), "case {i}: {answer:?}");
     }
-    assert_eq!(list(&url, &keys).await.unwrap(), [(1, P1.into(), "real".into())]);
+    assert_eq!(list(&url, &keys).await.unwrap(), [(1, P1.into(), enc("real"))]);
 
     // A board signature does not open the room either.
     let (_, answer) = attach_signing(&url, room, key, "board_list").await;
@@ -808,32 +818,35 @@ async fn boards_are_capped_per_post_per_room_and_across_the_relay() {
     })
     .await;
     let (_a, keys) = create(&url).await;
-    let big = "x".repeat(100);
-    assert!(refused(&post(&url, &keys, P1, &"x".repeat(101)).await, "too large"));
+    let big = "A".repeat(100);
+    assert!(refused(&raw_post(&url, &keys, P1, &"A".repeat(101)).await, "too large"));
     // Only base64, so a post takes the room on the wire that it was counted as.
-    assert!(refused(&post(&url, &keys, P1, "\u{1}\u{1}").await, "not base64"));
-    assert!(refused(&post(&url, &keys, P1, "\"quoted\"").await, "not base64"));
+    for bad in ["\u{1}\u{1}\u{1}\u{1}", "\"quoted\"", "x", "AAA "] {
+        assert!(refused(&raw_post(&url, &keys, P1, bad).await, "not base64"), "{bad:?}");
+    }
 
     // Bytes in one room.
-    assert!(matches!(post(&url, &keys, P1, &big).await, FromRelay::BoardPosted { .. }));
-    assert!(refused(&post(&url, &keys, P2, &big).await, "board is full"));
-    assert!(matches!(post(&url, &keys, P2, "small").await, FromRelay::BoardPosted { .. }));
+    assert!(matches!(raw_post(&url, &keys, P1, &big).await, FromRelay::BoardPosted { .. }));
+    assert!(refused(&raw_post(&url, &keys, P2, &big).await, "board is full"));
+    assert!(matches!(raw_post(&url, &keys, P2, "AAAA").await, FromRelay::BoardPosted { .. }));
     // Posts in one room.
-    assert!(refused(&post(&url, &keys, P3, "x").await, "board is full"));
+    assert!(refused(&raw_post(&url, &keys, P3, "AAAA").await, "board is full"));
     // Deleting makes room.
     assert!(matches!(delete(&url, &keys, P2).await, FromRelay::BoardDeleted));
-    assert!(matches!(post(&url, &keys, P3, "x").await, FromRelay::BoardPosted { .. }));
+    assert!(matches!(raw_post(&url, &keys, P3, "AAAA").await, FromRelay::BoardPosted { .. }));
 
-    // Bytes across rooms: 133 are held, so 100 more do not fit in 248.
+    // Bytes across rooms: 136 are held, so 100 more do not fit in 248.
     let (mut b, other) = create(&url).await;
-    assert!(refused(&post(&url, &other, P1, &big).await, "out of board space"));
-    assert!(matches!(post(&url, &other, P1, &"x".repeat(60)).await, FromRelay::BoardPosted { .. }));
+    assert!(refused(&raw_post(&url, &other, P1, &big).await, "out of board space"));
+    assert!(matches!(raw_post(&url, &other, P1, &"A".repeat(60)).await, FromRelay::BoardPosted { .. }));
     // Closing a room gives its share back.
     let (_c, third) = create(&url).await;
-    assert!(refused(&post(&url, &third, P1, &"x".repeat(60)).await, "out of board space"));
-    b.send(ToRelay::Panic).await;
+    assert!(refused(&raw_post(&url, &third, P1, &"A".repeat(60)).await, "out of board space"));
+    let answer = close_with(&url, other.room, &other.invite_key, "close").await;
+    assert!(matches!(answer, FromRelay::Closed));
     assert!(matches!(b.recv().await, Some(FromRelay::Closed)));
-    assert!(matches!(post(&url, &third, P1, &"x".repeat(60)).await, FromRelay::BoardPosted { .. }));
+    assert!(matches!(list(&url, &other).await, Err(FromRelay::Closed)));
+    assert!(matches!(raw_post(&url, &third, P1, &"A".repeat(60)).await, FromRelay::BoardPosted { .. }));
 }
 
 #[tokio::test]
@@ -854,7 +867,7 @@ async fn a_room_with_posts_outlives_its_members_but_its_chat_does_not() {
 
     // Well past the grace period, the room and its board are there.
     assert_eq!(relay.room_count(), 1);
-    assert_eq!(list(&url, &keys).await.unwrap(), [(1, P1.into(), "stillhere".into())]);
+    assert_eq!(list(&url, &keys).await.unwrap(), [(1, P1.into(), enc("stillhere"))]);
     // What was said in the room is not: the old session cannot come back
     // for it, and a new member starts after it.
     let (_, answer) = resume(&url, keys.room, &session, 0).await;
@@ -906,7 +919,7 @@ async fn a_full_board_can_still_be_listed_and_lists_take_turns() {
     let mut posted = 0;
     loop {
         let id = format!("{:016x}", posted + 1);
-        match post(&url, &keys, &id, &big).await {
+        match raw_post(&url, &keys, &id, &big).await {
             FromRelay::BoardPosted { .. } => posted += 1,
             full => break assert!(refused(&full, "board is full"), "{full:?}"),
         }

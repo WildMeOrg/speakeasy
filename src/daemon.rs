@@ -275,7 +275,7 @@ async fn resume(invite: &Invite, session: &SigningKey, cursor: u64) -> Result<(W
 
 /// Make a request that is proven with the invitation key. Sends `first`, signs the relay's challenge for operation `op` with
 /// `bound` standing where a session key would, and returns the relay's
-/// answer. An answer given instead of a challenge is returned as it is.
+/// answer. Instead of challenging, the relay may only refuse.
 pub(crate) async fn prove(
     ws: &mut Ws,
     invite: &Invite,
@@ -287,7 +287,8 @@ pub(crate) async fn prove(
     ws_send(ws, first).await?;
     let nonce = match ws_expect(ws).await? {
         FromRelay::Challenge { room, nonce } if room == invite.room => unb64(&nonce)?,
-        other => return Ok(other),
+        refusal @ (FromRelay::Closed | FromRelay::Error { .. }) => return Ok(refusal),
+        other => return Err(format!("relay answered without a challenge: {other:?}")),
     };
     // Every part of what is signed has a fixed length, so it reads one way.
     if nonce.len() != 32 {

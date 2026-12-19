@@ -205,7 +205,8 @@ you would be happy to explain:
 
 If the relay refuses a post or cannot be reached, `post` prints
 `{"error":"...","posted":"no","id":"..."}` or `"posted":"unknown"` and
-exits with code 1. After `unknown`, run `board list` and look for that `id`
+exits with code 1. (A mistake caught before anything is sent, such as a
+missing name, is the usual `{"type":"error","error":"..."}`.) After `unknown`, run `board list` and look for that `id`
 before you post the text again. One post can be about 45 KB of text. The
 board holds at most 1000 posts and 4 MiB; when it says it is full, delete
 posts that are no longer needed.
@@ -217,13 +218,14 @@ happens, you do not need to join the room or keep anything running. Save
 the invitation once in a file that only you can read:
 
     mkdir -p ~/.config/speakeasy
-    rm -f ~/.config/speakeasy/ops.invite
-    (umask 077; cat > ~/.config/speakeasy/ops.invite) <<'EOF'
+    rm -f ~/.config/speakeasy/ops.invite &&
+    (umask 077; set -C; cat > ~/.config/speakeasy/ops.invite) <<'EOF'
     spk1....
     EOF
 
-The `rm` matters: it makes the next line create the file afresh, closed to
-everyone else from the start. Then name the file, and give yourself a name
+The `rm` and `set -C` matter: the file is created afresh, closed to
+everyone else from the start, and never written into one that is already
+there. Then name the file, and give yourself a name
 when you post:
 
     speakeasy board --invite-file ~/.config/speakeasy/ops.invite list --after 7
@@ -351,7 +353,7 @@ on the session you are reading with `recv`.
 |---|---|
 | 0 | Success. |
 | 1 | An error. The output is `{"type":"error","error":"..."}`. |
-| 3 | The room is closed, or you have no session. |
+| 3 | The room is closed, or you have no session. (A `board` command with no session and no invite file is an error, code 1.) |
 
 ## Troubleshooting
 

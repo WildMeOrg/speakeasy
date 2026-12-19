@@ -269,7 +269,11 @@ fn invite_from_file(path: &Path) -> Result<String, String> {
         ));
     }
     let mut text = String::new();
-    file.take(1 << 16).read_to_string(&mut text).map_err(at)?;
+    const MOST: u64 = 1 << 16;
+    file.take(MOST + 1).read_to_string(&mut text).map_err(at)?;
+    if text.len() as u64 > MOST {
+        return Err(format!("{}: too large to be an invitation", path.display()));
+    }
     // The file may hold the whole text that `invite` prints.
     text.split_whitespace()
         .find(|word| word.starts_with(INVITE_PREFIX))
@@ -292,11 +296,13 @@ fn board_command(
     let (invite, handle) = match &invite_file {
         Some(path) => (invite_from_file(path)?, None),
         None => {
-            let handle = resolve(session).map_err(|e| match e.as_str() {
+            let no_session = |e: String| match e.as_str() {
                 NO_SESSION => "no session: join the room, or pass --invite-file".to_string(),
                 _ => e,
-            })?;
-            let reply = call(&handle, &Request::Invite, Duration::from_secs(5))?;
+            };
+            let handle = resolve(session).map_err(no_session)?;
+            let reply =
+                call(&handle, &Request::Invite, Duration::from_secs(5)).map_err(no_session)?;
             match reply["invite"].as_str() {
                 Some(invite) => (invite.to_string(), Some(handle)),
                 None => match reply["closed"].as_str() {
@@ -344,12 +350,13 @@ fn board_command(
             let id = board::new_id();
             match rt.block_on(board.post(&id, &name, re.as_deref(), &text)) {
                 Ok(n) => done(Ok(json!({"ok": true, "id": id, "n": n}))),
-                Err(why) if why.fail == Fail::Closed => done(Err(Fail::Closed)),
-                Err(why) => {
-                    let Fail::Error(error) = why.fail else { unreachable!() };
-                    println!("{}", json!({"error": error, "posted": why.posted, "id": id}));
-                    Ok(1)
-                }
+                Err(why) => match why.fail {
+                    Fail::Closed => done(Err(Fail::Closed)),
+                    Fail::Error(error) => {
+                        println!("{}", json!({"error": error, "posted": why.posted, "id": id}));
+                        Ok(1)
+                    }
+                },
             }
         }
         BoardCmd::List { after, thread, search } => {

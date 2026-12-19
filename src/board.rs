@@ -232,7 +232,7 @@ pub fn render(board: &[Entry], filter: &Filter) -> Vec<Value> {
     // is taken as the thread itself: its first post may have been deleted.
     let wanted = filter.thread.map(|id| {
         let found = board.iter().find(|e| e.id == id);
-        found.and_then(thread_of).unwrap_or(id).to_string()
+        found.and_then(thread_of).unwrap_or(id)
     });
     let needle = filter.search.map(str::to_lowercase);
     let mut out = Vec::new();
@@ -246,8 +246,8 @@ pub fn render(board: &[Entry], filter: &Filter) -> Vec<Value> {
             }
             continue;
         };
-        if let Some(wanted) = &wanted {
-            if e.id != *wanted && p.thread.as_ref() != Some(wanted) {
+        if let Some(wanted) = wanted {
+            if e.id != wanted && p.thread.as_deref() != Some(wanted) {
                 continue;
             }
         }

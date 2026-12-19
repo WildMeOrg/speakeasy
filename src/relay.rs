@@ -397,9 +397,13 @@ impl Conn {
     /// So: send it, send a close frame, and swallow input until the peer
     /// hangs up or a short deadline passes.
     async fn finish(&mut self, last: &FromRelay) {
-        if !self.send(last).await {
-            return;
+        if self.send(last).await {
+            self.hang_up().await;
         }
+    }
+
+    /// The graceful close that follows a terminal message.
+    async fn hang_up(&mut self) {
         let _ = timeout(self.write_timeout, self.tx.send(Message::Close(None))).await;
         let _ = timeout(Duration::from_secs(3), async {
             while let Some(Ok(_)) = self.rx.next().await {}
@@ -447,7 +451,7 @@ async fn connection(relay: Arc<Relay>, ws: WebSocket) {
         rx,
         write_timeout: relay.limits.write_timeout,
     };
-    // Held, if taken, until the answer has been sent.
+    // A board list's turn, held until the board has been sent.
     let mut listing = None;
     let hello = handshake(&relay, &mut conn, &mut listing);
     match timeout(relay.limits.handshake_timeout, hello).await {
@@ -456,7 +460,14 @@ async fn connection(relay: Arc<Relay>, ws: WebSocket) {
                 serve_seat(&relay, &mut conn, seat).await;
             }
         }
-        Ok(Err(reply)) => conn.finish(&reply).await,
+        Ok(Err(reply)) => {
+            let sent = conn.send(&reply).await;
+            // A board that has gone out no longer needs its copy or its turn.
+            drop((reply, listing));
+            if sent {
+                conn.hang_up().await;
+            }
+        }
         Err(_) => {}
     }
 }
@@ -725,10 +736,9 @@ async fn handshake(
             if data.len() > relay.limits.board_post_bytes {
                 return Err(err("post too large"));
             }
-            // Sealed posts are base64. Holding to that keeps a board the
-            // size it was counted as when it is sent out as JSON.
-            let base64 = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
-            if !data.bytes().all(base64) {
+            // Sealed posts are base64. Holding to that means a board sent
+            // out as JSON is the size it was counted as, plus its framing.
+            if unb64(&data).is_err() {
                 return Err(err("post is not base64"));
             }
             let digest = post_digest(&post, &data);
@@ -758,10 +768,20 @@ async fn handshake(
 
         ToRelay::BoardList { room: id } => {
             let (room, t, sig) = seatless(relay, conn, id, "board_list", &[]).await?;
+            // Proven first: only a holder of the invitation waits for a
+            // turn, and the board is copied only once it has one.
+            let proof = on_board(&room, &t, &sig, |_| FromRelay::BoardDeleted);
+            if !matches!(proof, FromRelay::BoardDeleted) {
+                return Err(proof);
+            }
             *listing = relay.listing.clone().acquire_owned().await.ok();
-            Err(on_board(&room, &t, &sig, |r| FromRelay::Board {
-                posts: r.board.clone(),
-            }))
+            let r = room.state.lock().unwrap();
+            Err(match r.closed {
+                true => FromRelay::Closed,
+                false => FromRelay::Board {
+                    posts: r.board.clone(),
+                },
+            })
         }
 
         ToRelay::BoardDelete { room: id, id: post } => {
