@@ -215,30 +215,12 @@ async fn attach(invite: &Invite, keys: &RoomKeys) -> Result<Attached, Fail> {
     let relay_session = SigningKey::from_bytes(&random());
     let session_pub = relay_session.verifying_key().to_bytes();
     let mut ws = ws_connect(&invite.relay).await.map_err(Fail::Io)?;
-    ws_send(
-        &mut ws,
-        &ToRelay::Attach {
-            room: invite.room,
-            session_key: b64(&session_pub),
-        },
-    )
-    .await
-    .map_err(Fail::Io)?;
-    let nonce = match ws_expect(&mut ws).await.map_err(Fail::Io)? {
-        FromRelay::Challenge { room, nonce } if room == invite.room => unb64(&nonce).map_err(Fail::Io)?,
-        FromRelay::Closed => return Err(Fail::Closed("closed".into())),
-        other => return Err(Fail::Closed(format!("relay refused attach: {other:?}"))),
+    let first = ToRelay::Attach {
+        room: invite.room,
+        session_key: b64(&session_pub),
     };
-    let t = transcript("attach", &invite.room, &nonce, &session_pub, 0);
-    ws_send(
-        &mut ws,
-        &ToRelay::Auth {
-            sig: sign(&keys.invite_key, &t),
-        },
-    )
-    .await
-    .map_err(Fail::Io)?;
-    match ws_expect(&mut ws).await.map_err(Fail::Io)? {
+    let answer = prove(&mut ws, invite, keys, &first, "attach", &session_pub).await;
+    match answer.map_err(Fail::Io)? {
         FromRelay::Attached {
             head,
             last_commit,
@@ -291,8 +273,7 @@ async fn resume(invite: &Invite, session: &SigningKey, cursor: u64) -> Result<(W
     }
 }
 
-/// Make one request that needs only the invitation: no seat, no cursor.
-/// Sends `first`, signs the relay's challenge for operation `op` with
+/// Make a request that is proven with the invitation key. Sends `first`, signs the relay's challenge for operation `op` with
 /// `bound` standing where a session key would, and returns the relay's
 /// answer. An answer given instead of a challenge is returned as it is.
 pub(crate) async fn prove(

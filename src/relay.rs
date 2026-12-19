@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
@@ -59,6 +59,9 @@ pub struct Limits {
     pub board_post_bytes: usize,
     /// Bytes on all boards together.
     pub board_total_bytes: usize,
+    /// Boards being sent out at one time. Each is a copy of a whole board,
+    /// so this bounds what listing can cost the relay in memory.
+    pub board_lists: usize,
     /// How long a room with posts survives with no connections and no
     /// board activity.
     pub board_idle: Duration,
@@ -80,6 +83,7 @@ impl Default for Limits {
             board_bytes: 4 << 20,
             board_post_bytes: 64 << 10,
             board_total_bytes: 1 << 30,
+            board_lists: 16,
             board_idle: Duration::from_secs(30 * 24 * 3600),
             handshake_timeout: Duration::from_secs(10),
             write_timeout: Duration::from_secs(10),
@@ -148,6 +152,13 @@ impl Room {
         self.next_generation
     }
 
+    /// Erase what was said in the room and who could come back for it.
+    fn clear_chat(&mut self) {
+        self.buffer.clear();
+        self.buffer_bytes = 0;
+        self.sessions.clear();
+    }
+
     /// A connection took a seat.
     fn occupy(&mut self) {
         self.connections += 1;
@@ -174,8 +185,11 @@ pub struct Relay {
     pending: Mutex<HashSet<Uuid>>,
     /// One permit per open connection, taken before the WebSocket upgrade.
     permits: Arc<Semaphore>,
-    /// Bytes held on all boards.
-    board_total: AtomicUsize,
+    /// Bytes held on all boards. Taken only while holding a room's lock,
+    /// or no lock at all.
+    board_total: Mutex<usize>,
+    /// One permit per board being sent out.
+    listing: Arc<Semaphore>,
     /// Whether the task that expires empty rooms has been started.
     sweeping: AtomicBool,
     limits: Limits,
@@ -187,7 +201,8 @@ impl Relay {
             rooms: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashSet::new()),
             permits: Arc::new(Semaphore::new(limits.max_connections)),
-            board_total: AtomicUsize::new(0),
+            board_total: Mutex::new(0),
+            listing: Arc::new(Semaphore::new(limits.board_lists)),
             sweeping: AtomicBool::new(false),
             limits,
         })
@@ -243,13 +258,11 @@ impl Relay {
                 return false;
             }
             r.closed = true;
-            r.buffer.clear();
-            r.buffer_bytes = 0;
-            r.sessions.clear();
+            r.clear_chat();
             r.group_info.clear();
             r.verifier.clear();
             r.board.clear();
-            self.board_total.fetch_sub(r.board_bytes, Ordering::Relaxed);
+            *self.board_total.lock().unwrap() -= r.board_bytes;
             r.board_bytes = 0;
         }
         self.rooms.lock().unwrap().remove(id);
@@ -284,9 +297,7 @@ impl Relay {
                 if r.board.is_empty() {
                     return true;
                 }
-                r.buffer.clear();
-                r.buffer_bytes = 0;
-                r.sessions.clear();
+                r.clear_chat();
                 now.duration_since(since.max(r.board_touched)) >= self.limits.board_idle
             });
         }
@@ -436,7 +447,10 @@ async fn connection(relay: Arc<Relay>, ws: WebSocket) {
         rx,
         write_timeout: relay.limits.write_timeout,
     };
-    match timeout(relay.limits.handshake_timeout, handshake(&relay, &mut conn)).await {
+    // Held, if taken, until the answer has been sent.
+    let mut listing = None;
+    let hello = handshake(&relay, &mut conn, &mut listing);
+    match timeout(relay.limits.handshake_timeout, hello).await {
         Ok(Ok((seat, reply))) => {
             if conn.send(&reply).await {
                 serve_seat(&relay, &mut conn, seat).await;
@@ -518,8 +532,13 @@ fn on_board(
 
 /// Authenticate and take a seat. Returns the seat with the reply to send.
 /// A request that takes no seat (close, the board) returns its answer as
-/// the error: either way it is the last thing sent.
-async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRelay), FromRelay> {
+/// the error: either way it is the last thing sent. `listing` is where a
+/// board list leaves its permit, for the caller to hold while it sends.
+async fn handshake(
+    relay: &Arc<Relay>,
+    conn: &mut Conn,
+    listing: &mut Option<OwnedSemaphorePermit>,
+) -> Result<(Seat, FromRelay), FromRelay> {
     let first = conn.recv().await.ok_or_else(|| err("bad hello"))?;
     match first {
         ToRelay::Create { session_key: key } => {
@@ -706,6 +725,12 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
             if data.len() > relay.limits.board_post_bytes {
                 return Err(err("post too large"));
             }
+            // Sealed posts are base64. Holding to that keeps a board the
+            // size it was counted as when it is sent out as JSON.
+            let base64 = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+            if !data.bytes().all(base64) {
+                return Err(err("post is not base64"));
+            }
             let digest = post_digest(&post, &data);
             let (room, t, sig) = seatless(relay, conn, id, "board_post", &digest).await?;
             Err(on_board(&room, &t, &sig, |r| {
@@ -718,14 +743,11 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
                 {
                     return err("board is full: delete posts that are no longer needed");
                 }
-                // Claimed first and given back if it is too much, so posts
-                // to different rooms cannot both take the last of the space.
-                if relay.board_total.fetch_add(size, Ordering::Relaxed) + size
-                    > limits.board_total_bytes
-                {
-                    relay.board_total.fetch_sub(size, Ordering::Relaxed);
+                let mut total = relay.board_total.lock().unwrap();
+                if *total + size > limits.board_total_bytes {
                     return err("relay is out of board space");
                 }
+                *total += size;
                 r.board_bytes += size;
                 r.board_head += 1;
                 let n = r.board_head;
@@ -736,6 +758,7 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
 
         ToRelay::BoardList { room: id } => {
             let (room, t, sig) = seatless(relay, conn, id, "board_list", &[]).await?;
+            *listing = relay.listing.clone().acquire_owned().await.ok();
             Err(on_board(&room, &t, &sig, |r| FromRelay::Board {
                 posts: r.board.clone(),
             }))
@@ -753,7 +776,7 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
                 let gone = r.board.remove(at);
                 let size = gone.id.len() + gone.data.len();
                 r.board_bytes -= size;
-                relay.board_total.fetch_sub(size, Ordering::Relaxed);
+                *relay.board_total.lock().unwrap() -= size;
                 FromRelay::BoardDeleted
             }))
         }

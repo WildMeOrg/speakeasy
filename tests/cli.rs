@@ -56,7 +56,11 @@ impl Agent {
     /// The binary, set up to see this agent's sessions and no others.
     fn command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_speakeasy"));
-        c.env("XDG_RUNTIME_DIR", &self.dir).env_remove("SPEAKEASY_SESSION");
+        c.env("XDG_RUNTIME_DIR", &self.dir);
+        // Nothing of the developer's own rooms may reach a test.
+        for var in ["SPEAKEASY_SESSION", "SPEAKEASY_INVITE_FILE", "SPEAKEASY_NAME"] {
+            c.env_remove(var);
+        }
         c
     }
 
@@ -302,6 +306,18 @@ fn agents_leave_each_other_posts_that_outlast_everyone_being_away() {
     // Everyone leaves. The room stays for its board, and can be joined.
     alice.run(&["leave"]);
     carol.run(&["leave"]);
+    // A session that was left says so, not that the room is closed.
+    let out = board(&alice, None, &["list"], None);
+    assert_eq!(out.code, 1, "{:?}", out.lines);
+    assert!(out.lines[0]["error"].as_str().unwrap().contains("--invite-file"));
+    // The name can come from the environment, like the file.
+    let out = bob
+        .command()
+        .args(["board", "list", "--after", "4"])
+        .env("SPEAKEASY_INVITE_FILE", &file)
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(relay.relay.room_count(), 1);
     assert_eq!(ids(&bob_board(&["list"], None)), all[1..]);
@@ -315,8 +331,46 @@ fn agents_leave_each_other_posts_that_outlast_everyone_being_away() {
     assert_eq!(out.of_type("closed").len(), 1);
     let out = bob_board(&["post", "--name", "bob"], Some("anyone?"));
     assert_eq!(out.code, 3, "{:?}", out.lines);
-    // And a session that has ended has no board.
+    // So does the session that closed it.
     assert_eq!(board(&dave, None, &["list"], None).code, 3);
+}
+
+#[test]
+fn a_failed_post_says_whether_it_may_be_on_the_board() {
+    use speakeasy::crypto::Invite;
+    use speakeasy::proto::FromRelay;
+    use std::os::unix::fs::OpenOptionsExt;
+    let agent = Agent::new();
+    let old_relay = FromRelay::Error { msg: "bad hello".into() };
+    for (refusal, posted, error) in [
+        // A relay from before boards: certainly not posted.
+        (Some(old_relay), "no", "does not support message boards"),
+        // The relay took the signed request and was not heard from again.
+        (None, "unknown", ""),
+    ] {
+        let relay = scripted::relay(|l| scripted::one_post(l, refusal));
+        let invite = Invite {
+            relay: relay.url.clone(),
+            room: uuid::Uuid::new_v4(),
+            secret: random(),
+        };
+        let file = agent.dir.join("invite");
+        let _ = std::fs::remove_file(&file);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .unwrap();
+        f.write_all(invite.encode().as_bytes()).unwrap();
+        let out = board(&agent, Some(&file), &["post", "--name", "a"], Some("hello"));
+        assert_eq!(out.code, 1, "{:?}", out.lines);
+        let line = &out.lines[0];
+        assert_eq!(line["posted"], posted, "{line}");
+        assert!(line["error"].as_str().unwrap().contains(error), "{line}");
+        assert_eq!(line["id"].as_str().unwrap().len(), 16);
+        relay.finish();
+    }
 }
 
 #[test]
@@ -822,6 +876,24 @@ mod scripted {
             head,
             last_commit: 0,
             group_info,
+        }
+    }
+
+    /// Take one board post. Answer it with `refusal`, or else challenge it,
+    /// take the signature, and hang up without saying what became of it.
+    pub async fn one_post(l: TcpListener, refusal: Option<FromRelay>) {
+        let mut ws = accept(&l).await;
+        let ToRelay::BoardPost { room, .. } = rx(&mut ws).await else {
+            panic!("expected a post")
+        };
+        match refusal {
+            Some(refusal) => tx(&mut ws, refusal).await,
+            None => {
+                tx(&mut ws, challenge(room)).await;
+                let ToRelay::Auth { .. } = rx(&mut ws).await else {
+                    panic!("expected auth")
+                };
+            }
         }
     }
 

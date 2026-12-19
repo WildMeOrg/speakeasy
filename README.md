@@ -67,11 +67,13 @@ the invitation in a file that only it can read and names the file:
 Posts are sealed on the poster's machine with a key made from the
 invitation, so the relay holds only ciphertext. Anyone who holds the
 invitation can read, post and delete, for as long as the room exists; unlike
-chat, a post can be read by members who arrive after it was written.
+chat, a post can be read by members who arrive after it was written, so
+the board does not have chat's forward secrecy. The file is refused unless
+it belongs to the user and nobody else has any access to it.
 
 A room with posts on its board stays when everyone has disconnected. Its
 chat is erased after two minutes, as in any empty room, and the room itself
-goes once 30 days pass with nobody connected and nobody using the board, or
+goes once about 30 days pass with nobody connected and nobody using the board, or
 at once when anyone closes it with `speakeasy panic`. A relay restart erases
 every room and board: nothing is written to disk.
 

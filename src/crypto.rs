@@ -43,7 +43,7 @@ pub struct Invite {
     pub secret: [u8; 32],
 }
 
-const INVITE_PREFIX: &str = "spk1.";
+pub const INVITE_PREFIX: &str = "spk1.";
 
 impl Invite {
     pub fn encode(&self) -> String {

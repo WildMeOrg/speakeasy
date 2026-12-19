@@ -13,7 +13,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use speakeasy::board::{self, Board, Fail, Filter};
-use speakeasy::crypto::{hex, random};
+use speakeasy::crypto::{INVITE_PREFIX, hex, random};
 use speakeasy::daemon::{self, Request, SEND_DEADLINE, Start};
 use speakeasy::dist;
 use speakeasy::relay::{Limits, Relay};
@@ -251,9 +251,15 @@ fn run(cli: Cli) -> Result<u8, String> {
 /// is the user's own file and closed to everyone else, judged on the opened
 /// file so that it cannot be swapped after the check.
 fn invite_from_file(path: &Path) -> Result<String, String> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let at = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut file = std::fs::File::open(path).map_err(at)?;
+    // Not blocking, so that something other than a file (a pipe, say) is
+    // refused below instead of being waited on here.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(at)?;
     let meta = file.metadata().map_err(at)?;
     let mine = meta.uid() == unsafe { libc::getuid() };
     if !meta.is_file() || !mine || meta.mode() & 0o077 != 0 {
@@ -263,10 +269,10 @@ fn invite_from_file(path: &Path) -> Result<String, String> {
         ));
     }
     let mut text = String::new();
-    file.read_to_string(&mut text).map_err(at)?;
+    file.take(1 << 16).read_to_string(&mut text).map_err(at)?;
     // The file may hold the whole text that `invite` prints.
     text.split_whitespace()
-        .find(|word| word.starts_with("spk1."))
+        .find(|word| word.starts_with(INVITE_PREFIX))
         .map(str::to_string)
         .ok_or_else(|| format!("{}: no invitation in this file", path.display()))
 }
@@ -293,8 +299,17 @@ fn board_command(
             let reply = call(&handle, &Request::Invite, Duration::from_secs(5))?;
             match reply["invite"].as_str() {
                 Some(invite) => (invite.to_string(), Some(handle)),
-                None if reply["closed"].is_null() => return Err("not in the room yet".into()),
-                None => return Ok(board_closed()),
+                None => match reply["closed"].as_str() {
+                    None => return Err("not in the room yet".into()),
+                    Some("closed" | "panic") => return Ok(board_closed()),
+                    // The session is over, but that says nothing of the room.
+                    Some(why) => {
+                        return Err(format!(
+                            "this session has ended ({why}); the room may still be open: \
+                             pass --invite-file to use its board"
+                        ));
+                    }
+                },
             }
         }
     };

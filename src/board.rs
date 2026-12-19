@@ -11,6 +11,7 @@
 //! withhold some; it cannot read one, write one, or pass one off under
 //! another post's id.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -138,8 +139,12 @@ impl Board {
                 let Some(parent) = board.iter().find(|e| e.id == re) else {
                     return Err(not_posted(Fail::Error(format!("no post {re} on the board"))));
                 };
-                let root = parent.post.as_ref().and_then(|p| p.thread.clone());
-                Some(root.unwrap_or_else(|| parent.id.clone()))
+                // Its thread is inside the seal with the rest of it.
+                let Some(parent_post) = &parent.post else {
+                    let why = format!("post {re} cannot be read, so it cannot be answered");
+                    return Err(not_posted(Fail::Error(why)));
+                };
+                Some(parent_post.thread.clone().unwrap_or_else(|| parent.id.clone()))
             }
         };
         let ts = SystemTime::now()
@@ -216,12 +221,18 @@ fn utc(ts: u64) -> String {
 /// board whatever the filter. A post that could not be read is shown as
 /// such, unless the filter is about what posts say.
 pub fn render(board: &[Entry], filter: &Filter) -> Vec<Value> {
-    let thread_of = |e: &Entry| e.post.as_ref().and_then(|p| p.thread.clone());
+    fn thread_of(e: &Entry) -> Option<&str> {
+        e.post.as_ref().and_then(|p| p.thread.as_deref())
+    }
+    let mut replies: HashMap<&str, usize> = HashMap::new();
+    for thread in board.iter().filter_map(thread_of) {
+        *replies.entry(thread).or_default() += 1;
+    }
     // The thread a named post belongs to. A name that is not on the board
     // is taken as the thread itself: its first post may have been deleted.
     let wanted = filter.thread.map(|id| {
         let found = board.iter().find(|e| e.id == id);
-        found.and_then(thread_of).unwrap_or_else(|| id.to_string())
+        found.and_then(thread_of).unwrap_or(id).to_string()
     });
     let needle = filter.search.map(str::to_lowercase);
     let mut out = Vec::new();
@@ -248,11 +259,7 @@ pub fn render(board: &[Entry], filter: &Filter) -> Vec<Value> {
         }
         let mut line = json!({"n": e.n, "id": e.id, "thread": p.thread});
         if p.thread.is_none() {
-            let replies = board
-                .iter()
-                .filter(|r| thread_of(r).as_deref() == Some(e.id.as_str()))
-                .count();
-            line["replies"] = json!(replies);
+            line["replies"] = json!(replies.get(e.id.as_str()).copied().unwrap_or(0));
         }
         line["from"] = json!(p.from);
         line["at"] = json!(utc(p.ts));
