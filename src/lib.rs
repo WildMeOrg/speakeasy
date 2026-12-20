@@ -1,5 +1,6 @@
 //! Speakeasy: ephemeral, end-to-end encrypted rooms for agents.
 
+pub mod board;
 pub mod crypto;
 pub mod daemon;
 pub mod dist;

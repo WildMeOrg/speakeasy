@@ -6,10 +6,15 @@
 //! each connection holds a cursor into it.
 //!
 //! Lock order: a room's state lock is never held while taking the room map.
+//!
+//! A room also holds a message board: sealed posts that anyone with the
+//! invitation can add, read and delete without taking a seat. A room with
+//! posts outlives its last connection (see `sweep`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::Router;
@@ -20,12 +25,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{Semaphore, watch};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
-use crate::crypto::{b64, random, transcript, unb64, verify};
-use crate::proto::{FromRelay, Kind, ToRelay};
+use crate::crypto::{b64, post_digest, random, transcript, unb64, valid_post_id, verify};
+use crate::proto::{FromRelay, Kind, Post, ToRelay};
 
 /// Longest submission id accepted. Clients use 32 hex characters.
 const MAX_ID: usize = 64;
@@ -43,8 +48,23 @@ pub struct Limits {
     pub max_message: usize,
     pub buffer_frames: usize,
     pub buffer_bytes: usize,
-    /// How long a room with no connections survives.
+    /// How long a room with no connections keeps its chat state, and how
+    /// long it survives at all if its board is empty.
     pub empty_grace: Duration,
+    /// Posts on one room's board.
+    pub board_posts: usize,
+    /// Bytes on one room's board, counting each post's id and sealed data.
+    pub board_bytes: usize,
+    /// Largest sealed post accepted.
+    pub board_post_bytes: usize,
+    /// Bytes on all boards together.
+    pub board_total_bytes: usize,
+    /// Boards being sent out at one time. Each is a copy of a whole board,
+    /// so this bounds what listing can cost the relay in memory.
+    pub board_lists: usize,
+    /// How long a room with posts survives with no connections and no
+    /// board activity.
+    pub board_idle: Duration,
     pub handshake_timeout: Duration,
     pub write_timeout: Duration,
 }
@@ -59,6 +79,12 @@ impl Default for Limits {
             buffer_frames: 1024,
             buffer_bytes: 8 << 20,
             empty_grace: Duration::from_secs(120),
+            board_posts: 1000,
+            board_bytes: 4 << 20,
+            board_post_bytes: 64 << 10,
+            board_total_bytes: 1 << 30,
+            board_lists: 16,
+            board_idle: Duration::from_secs(30 * 24 * 3600),
             handshake_timeout: Duration::from_secs(10),
             write_timeout: Duration::from_secs(10),
         }
@@ -98,9 +124,15 @@ struct Room {
     /// Source of seat generations. Room-wide and never reused, so a seat
     /// left over from a removed session can never look current again.
     next_generation: u64,
-    /// Counts the times the room has become empty, so a stale expiry timer
-    /// cannot close a room that was reoccupied and emptied again.
-    empty_epoch: u64,
+    /// When the last connection went away. None while anyone is connected.
+    empty_since: Option<Instant>,
+    /// The message board, oldest first.
+    board: Vec<Post>,
+    board_bytes: usize,
+    /// The number given to the latest post.
+    board_head: u64,
+    /// When the board was last used by someone holding the invitation.
+    board_touched: Instant,
     closed: bool,
 }
 
@@ -118,6 +150,19 @@ impl Room {
     fn new_generation(&mut self) -> u64 {
         self.next_generation += 1;
         self.next_generation
+    }
+
+    /// Erase what was said in the room and who could come back for it.
+    fn clear_chat(&mut self) {
+        self.buffer.clear();
+        self.buffer_bytes = 0;
+        self.sessions.clear();
+    }
+
+    /// A connection took a seat.
+    fn occupy(&mut self) {
+        self.connections += 1;
+        self.empty_since = None;
     }
 }
 
@@ -140,6 +185,13 @@ pub struct Relay {
     pending: Mutex<HashSet<Uuid>>,
     /// One permit per open connection, taken before the WebSocket upgrade.
     permits: Arc<Semaphore>,
+    /// Bytes held on all boards. Taken only while holding a room's lock,
+    /// or no lock at all.
+    board_total: Mutex<usize>,
+    /// One permit per board being sent out.
+    listing: Arc<Semaphore>,
+    /// Whether the task that expires empty rooms has been started.
+    sweeping: AtomicBool,
     limits: Limits,
 }
 
@@ -149,6 +201,9 @@ impl Relay {
             rooms: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashSet::new()),
             permits: Arc::new(Semaphore::new(limits.max_connections)),
+            board_total: Mutex::new(0),
+            listing: Arc::new(Semaphore::new(limits.board_lists)),
+            sweeping: AtomicBool::new(false),
             limits,
         })
     }
@@ -188,25 +243,82 @@ impl Relay {
     /// critical section. The room is marked closed before it leaves the map,
     /// so there is no moment when it is findable-but-gone or gone-but-open.
     /// Returns whether the room is closed afterwards.
-    fn close_if(&self, id: &Uuid, room: &RoomHandle, allowed: impl FnOnce(&Room) -> bool) -> bool {
+    fn close_if(
+        &self,
+        id: &Uuid,
+        room: &RoomHandle,
+        allowed: impl FnOnce(&mut Room) -> bool,
+    ) -> bool {
         {
             let mut r = room.state.lock().unwrap();
             if r.closed {
                 return true;
             }
-            if !allowed(&r) {
+            if !allowed(&mut r) {
                 return false;
             }
             r.closed = true;
-            r.buffer.clear();
-            r.buffer_bytes = 0;
-            r.sessions.clear();
+            r.clear_chat();
             r.group_info.clear();
             r.verifier.clear();
+            r.board.clear();
+            *self.board_total.lock().unwrap() -= r.board_bytes;
+            r.board_bytes = 0;
         }
         self.rooms.lock().unwrap().remove(id);
         room.wake();
         true
+    }
+
+    /// Deal with rooms nobody is connected to. Each room is judged and acted
+    /// on under its own lock, so a seat taken or a post made meanwhile counts.
+    ///
+    /// Once a room has been empty for the grace period:
+    /// - with no posts, it closes;
+    /// - with posts, it lies dormant: its chat frames and sessions are
+    ///   erased, so chat ciphertext stays no longer than in a room without a
+    ///   board, while the invitation and the board go on working;
+    /// - it closes when it has also gone the idle period without anyone
+    ///   connecting or using the board.
+    fn sweep(&self) {
+        let rooms: Vec<_> = {
+            let map = self.rooms.lock().unwrap();
+            map.iter().map(|(id, room)| (*id, room.clone())).collect()
+        };
+        for (id, room) in rooms {
+            self.close_if(&id, &room, |r| {
+                let now = Instant::now();
+                let Some(since) = r.empty_since else {
+                    return false;
+                };
+                if now.duration_since(since) < self.limits.empty_grace {
+                    return false;
+                }
+                if r.board.is_empty() {
+                    return true;
+                }
+                r.clear_chat();
+                now.duration_since(since.max(r.board_touched)) >= self.limits.board_idle
+            });
+        }
+    }
+
+    /// Start sweeping, once. Called when a room is created, so it runs
+    /// however the router is mounted. It ends when the relay is dropped.
+    fn start_sweep(self: &Arc<Self>) {
+        if self.sweeping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let relay = Arc::downgrade(self);
+        let every = (self.limits.empty_grace / 10)
+            .clamp(Duration::from_millis(10), Duration::from_secs(10));
+        tokio::spawn(async move {
+            loop {
+                sleep(every).await;
+                let Some(relay) = relay.upgrade() else { return };
+                relay.sweep();
+            }
+        });
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -285,9 +397,13 @@ impl Conn {
     /// So: send it, send a close frame, and swallow input until the peer
     /// hangs up or a short deadline passes.
     async fn finish(&mut self, last: &FromRelay) {
-        if !self.send(last).await {
-            return;
+        if self.send(last).await {
+            self.hang_up().await;
         }
+    }
+
+    /// The graceful close that follows a terminal message.
+    async fn hang_up(&mut self) {
         let _ = timeout(self.write_timeout, self.tx.send(Message::Close(None))).await;
         let _ = timeout(Duration::from_secs(3), async {
             while let Some(Ok(_)) = self.rx.next().await {}
@@ -310,7 +426,6 @@ impl Conn {
 /// An authenticated connection's place in a room. Dropping it is what
 /// releases the place, so no early return or cancelled future can leak one.
 struct Seat {
-    relay: Arc<Relay>,
     id: Uuid,
     room: Arc<RoomHandle>,
     session_key: Vec<u8>,
@@ -320,24 +435,11 @@ struct Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        let emptied = {
-            let mut r = self.room.state.lock().unwrap();
-            r.connections = r.connections.saturating_sub(1);
-            if r.connections == 0 && !r.closed {
-                r.empty_epoch += 1;
-                Some(r.empty_epoch)
-            } else {
-                None
-            }
-        };
-        // Start the empty-room timer. It only fires if the room stayed empty
-        // for the whole grace period.
-        if let Some(epoch) = emptied {
-            let (relay, id, room) = (self.relay.clone(), self.id, self.room.clone());
-            tokio::spawn(async move {
-                tokio::time::sleep(relay.limits.empty_grace).await;
-                relay.close_if(&id, &room, |r| r.connections == 0 && r.empty_epoch == epoch);
-            });
+        let mut r = self.room.state.lock().unwrap();
+        r.connections = r.connections.saturating_sub(1);
+        // The sweep takes it from here.
+        if r.connections == 0 {
+            r.empty_since = Some(Instant::now());
         }
     }
 }
@@ -349,13 +451,23 @@ async fn connection(relay: Arc<Relay>, ws: WebSocket) {
         rx,
         write_timeout: relay.limits.write_timeout,
     };
-    match timeout(relay.limits.handshake_timeout, handshake(&relay, &mut conn)).await {
+    // A board list's turn, held until the board has been sent.
+    let mut listing = None;
+    let hello = handshake(&relay, &mut conn, &mut listing);
+    match timeout(relay.limits.handshake_timeout, hello).await {
         Ok(Ok((seat, reply))) => {
             if conn.send(&reply).await {
                 serve_seat(&relay, &mut conn, seat).await;
             }
         }
-        Ok(Err(reply)) => conn.finish(&reply).await,
+        Ok(Err(reply)) => {
+            let sent = conn.send(&reply).await;
+            // A board that has gone out no longer needs its copy or its turn.
+            drop((reply, listing));
+            if sent {
+                conn.hang_up().await;
+            }
+        }
         Err(_) => {}
     }
 }
@@ -392,8 +504,51 @@ impl Drop for Pending<'_> {
     }
 }
 
+/// The first half of a request that takes no seat: challenge whoever is
+/// asking about room `id`. Returns the room, what a valid answer signs
+/// (`bound` stands where a session key would), and the signature offered.
+async fn seatless(
+    relay: &Relay,
+    conn: &mut Conn,
+    id: Uuid,
+    op: &str,
+    bound: &[u8],
+) -> Result<(Arc<RoomHandle>, Vec<u8>, String), FromRelay> {
+    let room = relay.lookup(&id)?;
+    let nonce = challenge(conn, id).await?;
+    let Some(ToRelay::Auth { sig }) = conn.recv().await else {
+        return Err(err("expected auth"));
+    };
+    Ok((room, transcript(op, &id, &nonce, bound, 0), sig))
+}
+
+/// The second half of a board request: the room, locked, for a holder of
+/// the invitation only. Counts as use of the board.
+fn on_board<'a>(
+    room: &'a RoomHandle,
+    signed: &[u8],
+    sig: &str,
+) -> Result<MutexGuard<'a, Room>, FromRelay> {
+    let mut r = room.state.lock().unwrap();
+    if r.closed {
+        return Err(FromRelay::Closed);
+    }
+    if !verify(&r.verifier, signed, sig) {
+        return Err(err("bad signature"));
+    }
+    r.board_touched = Instant::now();
+    Ok(r)
+}
+
 /// Authenticate and take a seat. Returns the seat with the reply to send.
-async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRelay), FromRelay> {
+/// A request that takes no seat (close, the board) returns its answer as
+/// the error: either way it is the last thing sent. `listing` is where a
+/// board list leaves its permit, for the caller to hold while it sends.
+async fn handshake(
+    relay: &Arc<Relay>,
+    conn: &mut Conn,
+    listing: &mut Option<OwnedSemaphorePermit>,
+) -> Result<(Seat, FromRelay), FromRelay> {
     let first = conn.recv().await.ok_or_else(|| err("bad hello"))?;
     match first {
         ToRelay::Create { session_key: key } => {
@@ -436,7 +591,11 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
                     group_info: group_info.clone(),
                     connections: 1,
                     next_generation: 0,
-                    empty_epoch: 0,
+                    empty_since: None,
+                    board: Vec::new(),
+                    board_bytes: 0,
+                    board_head: 0,
+                    board_touched: Instant::now(),
                     closed: false,
                 }),
                 tick: watch::channel(0).0,
@@ -448,8 +607,8 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
                 }
                 rooms.insert(id, room.clone());
             }
+            relay.start_sweep();
             let seat = Seat {
-                relay: relay.clone(),
                 id,
                 room,
                 session_key: key,
@@ -493,7 +652,7 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
                     generation,
                 },
             );
-            r.connections += 1;
+            r.occupy();
             let attached = FromRelay::Attached {
                 head,
                 last_commit: r.last_commit,
@@ -501,7 +660,6 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
             };
             drop(r);
             let seat = Seat {
-                relay: relay.clone(),
                 id,
                 room,
                 session_key: key,
@@ -546,10 +704,9 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
             }
             let generation = r.new_generation();
             r.sessions.get_mut(&key).unwrap().generation = generation;
-            r.connections += 1;
+            r.occupy();
             drop(r);
             let seat = Seat {
-                relay: relay.clone(),
                 id,
                 room: room.clone(),
                 session_key: key,
@@ -562,12 +719,7 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
         }
 
         ToRelay::Close { room: id } => {
-            let room = relay.lookup(&id)?;
-            let nonce = challenge(conn, id).await?;
-            let Some(ToRelay::Auth { sig }) = conn.recv().await else {
-                return Err(err("expected auth"));
-            };
-            let t = transcript("close", &id, &nonce, &[], 0);
+            let (room, t, sig) = seatless(relay, conn, id, "close", &[]).await?;
             // Shut by this request, or by someone else's just before it.
             if relay.close_if(&id, &room, |r| verify(&r.verifier, &t, &sig)) {
                 Err(FromRelay::Closed)
@@ -576,7 +728,73 @@ async fn handshake(relay: &Arc<Relay>, conn: &mut Conn) -> Result<(Seat, FromRel
             }
         }
 
-        _ => Err(err("expected create, attach, resume or close")),
+        ToRelay::BoardPost { room: id, id: post, data } => {
+            if !valid_post_id(&post) {
+                return Err(err("bad post id"));
+            }
+            if data.len() > relay.limits.board_post_bytes {
+                return Err(err("post too large"));
+            }
+            // Sealed posts are base64. Holding to that means a board sent
+            // out as JSON is the size it was counted as, plus its framing.
+            if unb64(&data).is_err() {
+                return Err(err("post is not base64"));
+            }
+            let digest = post_digest(&post, &data);
+            let (room, t, sig) = seatless(relay, conn, id, "board_post", &digest).await?;
+            let mut r = on_board(&room, &t, &sig)?;
+            let limits = &relay.limits;
+            let size = post.len() + data.len();
+            if r.board.iter().any(|p| p.id == post) {
+                return Err(err("duplicate post id"));
+            }
+            if r.board.len() >= limits.board_posts || r.board_bytes + size > limits.board_bytes {
+                return Err(err("board is full: delete posts that are no longer needed"));
+            }
+            let mut total = relay.board_total.lock().unwrap();
+            if *total + size > limits.board_total_bytes {
+                return Err(err("relay is out of board space"));
+            }
+            *total += size;
+            r.board_bytes += size;
+            r.board_head += 1;
+            let n = r.board_head;
+            r.board.push(Post { n, id: post, data });
+            Err(FromRelay::BoardPosted { n })
+        }
+
+        ToRelay::BoardList { room: id } => {
+            let (room, t, sig) = seatless(relay, conn, id, "board_list", &[]).await?;
+            // Proven first: only a holder of the invitation waits for a
+            // turn, and the board is copied only once it has one.
+            drop(on_board(&room, &t, &sig)?);
+            *listing = relay.listing.clone().acquire_owned().await.ok();
+            let r = room.state.lock().unwrap();
+            Err(match r.closed {
+                true => FromRelay::Closed,
+                false => FromRelay::Board {
+                    posts: r.board.clone(),
+                },
+            })
+        }
+
+        ToRelay::BoardDelete { room: id, id: post } => {
+            if !valid_post_id(&post) {
+                return Err(err("bad post id"));
+            }
+            let (room, t, sig) = seatless(relay, conn, id, "board_delete", post.as_bytes()).await?;
+            let mut r = on_board(&room, &t, &sig)?;
+            let Some(at) = r.board.iter().position(|p| p.id == post) else {
+                return Err(err("no such post"));
+            };
+            let gone = r.board.remove(at);
+            let size = gone.id.len() + gone.data.len();
+            r.board_bytes -= size;
+            *relay.board_total.lock().unwrap() -= size;
+            Err(FromRelay::BoardDeleted)
+        }
+
+        _ => Err(err("expected create, attach, resume, close or a board request")),
     }
 }
 

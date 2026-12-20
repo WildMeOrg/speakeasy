@@ -6,12 +6,14 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use speakeasy::crypto::{hex, random};
+use speakeasy::board::{self, Board, Fail, Filter};
+use speakeasy::crypto::{INVITE_PREFIX, hex, random};
 use speakeasy::daemon::{self, Request, SEND_DEADLINE, Start};
 use speakeasy::dist;
 use speakeasy::relay::{Limits, Relay};
@@ -73,6 +75,16 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         port: u16,
     },
+    /// Read and write the room's message board: posts that stay for members
+    /// who come later, until the room closes
+    Board {
+        /// A private file holding the invitation, for using the board
+        /// without a running session. Also SPEAKEASY_INVITE_FILE.
+        #[arg(long, global = true, env = "SPEAKEASY_INVITE_FILE")]
+        invite_file: Option<PathBuf>,
+        #[command(subcommand)]
+        action: BoardCmd,
+    },
     /// Close the room for everyone, immediately
     Panic,
     /// Leave quietly without closing the room
@@ -84,6 +96,34 @@ enum Cmd {
     },
     #[command(hide = true)]
     Daemon,
+}
+
+#[derive(Subcommand)]
+enum BoardCmd {
+    /// Post the text on stdin
+    Post {
+        /// Answer in the thread of the post with this id
+        #[arg(long)]
+        re: Option<String>,
+        /// Name shown on the post. The default is your name in the room.
+        /// Also SPEAKEASY_NAME.
+        #[arg(long, env = "SPEAKEASY_NAME")]
+        name: Option<String>,
+    },
+    /// Print posts as JSON lines, oldest first
+    List {
+        /// Only posts numbered above this: what is new since you last looked
+        #[arg(long)]
+        after: Option<u64>,
+        /// Only the thread that the post with this id belongs to
+        #[arg(long)]
+        thread: Option<String>,
+        /// Only posts containing the text given on stdin, in any case
+        #[arg(long)]
+        search: bool,
+    },
+    /// Delete the post with this id
+    Delete { id: String },
 }
 
 const CLOSED: u8 = 3;
@@ -192,6 +232,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             }
         }
         Cmd::Ui { port } => ui::run(resolve(cli.session)?, port),
+        Cmd::Board { invite_file, action } => board_command(cli.session, invite_file, action),
         Cmd::Panic => {
             let handle = resolve(cli.session)?;
             let reply = call(&handle, &Request::Panic, Duration::from_secs(15))?;
@@ -206,21 +247,167 @@ fn run(cli: Cli) -> Result<u8, String> {
     }
 }
 
+/// The invitation from a file the agent keeps for itself. Refused unless it
+/// is the user's own file and closed to everyone else, judged on the opened
+/// file so that it cannot be swapped after the check.
+fn invite_from_file(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    // Not blocking, so that something other than a file (a pipe, say) is
+    // refused below instead of being waited on here.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(at)?;
+    let meta = file.metadata().map_err(at)?;
+    let mine = meta.uid() == unsafe { libc::getuid() };
+    if !meta.is_file() || !mine || meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} must be your own file that nobody else can read (chmod 600)",
+            path.display()
+        ));
+    }
+    let mut text = String::new();
+    const MOST: u64 = 1 << 16;
+    file.take(MOST + 1).read_to_string(&mut text).map_err(at)?;
+    if text.len() as u64 > MOST {
+        return Err(format!("{}: too large to be an invitation", path.display()));
+    }
+    // The file may hold the whole text that `invite` prints.
+    text.split_whitespace()
+        .find(|word| word.starts_with(INVITE_PREFIX))
+        .map(str::to_string)
+        .ok_or_else(|| format!("{}: no invitation in this file", path.display()))
+}
+
+fn board_closed() -> u8 {
+    println!("{}", json!({"type": "closed", "reason": "closed"}));
+    CLOSED
+}
+
+/// A board command. The invitation comes from the file, or else from the
+/// running session, which also supplies the default name.
+fn board_command(
+    session: Option<String>,
+    invite_file: Option<PathBuf>,
+    action: BoardCmd,
+) -> Result<u8, String> {
+    let (invite, handle) = match &invite_file {
+        Some(path) => (invite_from_file(path)?, None),
+        None => {
+            let no_session = |e: String| match e.as_str() {
+                NO_SESSION => "no session: join the room, or pass --invite-file".to_string(),
+                _ => e,
+            };
+            let handle = resolve(session).map_err(no_session)?;
+            match session_invite(&handle).map_err(no_session)? {
+                Ok(invite) => (invite, Some(handle)),
+                Err(reason) => match reason.as_str().unwrap_or_default() {
+                    "closed" | "panic" => return Ok(board_closed()),
+                    // The session is over, but that says nothing of the room.
+                    why => {
+                        return Err(format!(
+                            "this session has ended ({why}); the room may still be open: \
+                             pass --invite-file to use its board"
+                        ));
+                    }
+                },
+            }
+        }
+    };
+    let board = Board::new(&invite)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let done = |outcome: Result<Value, Fail>| match outcome {
+        Ok(line) => {
+            println!("{line}");
+            Ok(0)
+        }
+        Err(Fail::Closed) => Ok(board_closed()),
+        Err(Fail::Error(e)) => Err(e),
+    };
+    match action {
+        BoardCmd::Post { re, name } => {
+            let name = match (name, &handle) {
+                (Some(name), _) => name,
+                (None, Some(handle)) => call(handle, &Request::Status, Duration::from_secs(5))?
+                    ["name"]
+                    .as_str()
+                    .ok_or("the session did not say its name; pass --name")?
+                    .to_string(),
+                (None, None) => return Err("pass --name: the name to show on your posts".into()),
+            };
+            let text = stdin_text()?;
+            if text.trim().is_empty() {
+                return Err("pass the text of the post on stdin".into());
+            }
+            let id = board::new_id();
+            match rt.block_on(board.post(&id, &name, re.as_deref(), &text)) {
+                Ok(n) => done(Ok(json!({"ok": true, "id": id, "n": n}))),
+                Err(why) => match why.fail {
+                    Fail::Closed => done(Err(Fail::Closed)),
+                    Fail::Error(error) => {
+                        println!("{}", json!({"error": error, "posted": why.posted, "id": id}));
+                        Ok(1)
+                    }
+                },
+            }
+        }
+        BoardCmd::List { after, thread, search } => {
+            let needle = match search {
+                true => Some(stdin_text()?.trim().to_string()).filter(|s| !s.is_empty()),
+                false => None,
+            };
+            if search && needle.is_none() {
+                return Err("pass the text to search for on stdin".into());
+            }
+            let filter = Filter {
+                after,
+                thread: thread.as_deref(),
+                search: needle.as_deref(),
+            };
+            match rt.block_on(board.list()) {
+                Ok(entries) => {
+                    for line in board::render(&entries, &filter) {
+                        println!("{line}");
+                    }
+                    Ok(0)
+                }
+                Err(fail) => done(Err(fail)),
+            }
+        }
+        BoardCmd::Delete { id } => done(rt.block_on(board.delete(&id)).map(|()| json!({"ok": true}))),
+    }
+}
+
+/// The session's invitation, or why the session no longer has one.
+fn session_invite(handle: &str) -> Result<Result<String, Value>, String> {
+    let reply = call(handle, &Request::Invite, Duration::from_secs(5))?;
+    if let Some(invite) = reply["invite"].as_str() {
+        return Ok(Ok(invite.to_string()));
+    }
+    if reply["error"].is_string() {
+        // A daemon started by an older client does not know the request.
+        return Err("this session was started by an older speakeasy and cannot \
+                    give out its invitation; use the invitation you were given"
+            .into());
+    }
+    if reply["closed"].is_null() {
+        return Err("not in the room yet".into());
+    }
+    Ok(Err(reply["closed"].clone()))
+}
+
 /// What to paste to another agent, or why the room is closed.
 fn invite_text(handle: &str) -> Result<Result<String, Value>, String> {
-    let reply = call(handle, &Request::Invite, Duration::from_secs(5))?;
-    let Some(invite) = reply["invite"].as_str() else {
-        if reply["error"].is_string() {
-            // A daemon started by an older client does not know the request.
-            return Err("this session was started by an older speakeasy and cannot \
-                        produce the invite text; use the invitation you were given"
-                .into());
-        }
-        if reply["closed"].is_null() {
-            return Err("not in the room yet".into());
-        }
-        return Ok(Err(reply["closed"].clone()));
+    let invite = match session_invite(handle)? {
+        Ok(invite) => invite,
+        Err(reason) => return Ok(Err(reason)),
     };
+    let invite = invite.as_str();
     let version = env!("CARGO_PKG_VERSION");
     let sums = dist::installed_sums();
     let url = dist::release_url(version);

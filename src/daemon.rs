@@ -140,9 +140,9 @@ impl Shared {
 
 // ------------------------------------------------------------ relay transport
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-async fn ws_connect(relay: &str) -> Result<Ws, String> {
+pub(crate) async fn ws_connect(relay: &str) -> Result<Ws, String> {
     let url = format!("{}/ws", relay.trim_end_matches('/'));
     let (ws, _) = timeout(IO_TIMEOUT, tokio_tungstenite::connect_async(url))
         .await
@@ -215,30 +215,12 @@ async fn attach(invite: &Invite, keys: &RoomKeys) -> Result<Attached, Fail> {
     let relay_session = SigningKey::from_bytes(&random());
     let session_pub = relay_session.verifying_key().to_bytes();
     let mut ws = ws_connect(&invite.relay).await.map_err(Fail::Io)?;
-    ws_send(
-        &mut ws,
-        &ToRelay::Attach {
-            room: invite.room,
-            session_key: b64(&session_pub),
-        },
-    )
-    .await
-    .map_err(Fail::Io)?;
-    let nonce = match ws_expect(&mut ws).await.map_err(Fail::Io)? {
-        FromRelay::Challenge { room, nonce } if room == invite.room => unb64(&nonce).map_err(Fail::Io)?,
-        FromRelay::Closed => return Err(Fail::Closed("closed".into())),
-        other => return Err(Fail::Closed(format!("relay refused attach: {other:?}"))),
+    let first = ToRelay::Attach {
+        room: invite.room,
+        session_key: b64(&session_pub),
     };
-    let t = transcript("attach", &invite.room, &nonce, &session_pub, 0);
-    ws_send(
-        &mut ws,
-        &ToRelay::Auth {
-            sig: sign(&keys.invite_key, &t),
-        },
-    )
-    .await
-    .map_err(Fail::Io)?;
-    match ws_expect(&mut ws).await.map_err(Fail::Io)? {
+    let answer = prove(&mut ws, invite, keys, &first, "attach", &session_pub).await;
+    match answer.map_err(Fail::Io)? {
         FromRelay::Attached {
             head,
             last_commit,
@@ -291,20 +273,39 @@ async fn resume(invite: &Invite, session: &SigningKey, cursor: u64) -> Result<(W
     }
 }
 
-/// Close the room using only the invitation: no seat, no cursor. Ok means
-/// the relay closed it or has no such room, now or still to come.
+/// Make a request that is proven with the invitation key. Sends `first`, signs the relay's challenge for operation `op` with
+/// `bound` standing where a session key would, and returns the relay's
+/// answer. Instead of challenging, the relay may only refuse.
+pub(crate) async fn prove(
+    ws: &mut Ws,
+    invite: &Invite,
+    keys: &RoomKeys,
+    first: &ToRelay,
+    op: &str,
+    bound: &[u8],
+) -> Result<FromRelay, String> {
+    ws_send(ws, first).await?;
+    let nonce = match ws_expect(ws).await? {
+        FromRelay::Challenge { room, nonce } if room == invite.room => unb64(&nonce)?,
+        refusal @ (FromRelay::Closed | FromRelay::Error { .. }) => return Ok(refusal),
+        other => return Err(format!("relay answered without a challenge: {other:?}")),
+    };
+    // Every part of what is signed has a fixed length, so it reads one way.
+    if nonce.len() != 32 {
+        return Err("relay sent a malformed challenge".into());
+    }
+    let t = transcript(op, &invite.room, &nonce, bound, 0);
+    let sig = sign(&keys.invite_key, &t);
+    ws_send(ws, &ToRelay::Auth { sig }).await?;
+    ws_expect(ws).await
+}
+
+/// Close the room using only the invitation. Ok means the relay closed it
+/// or has no such room, now or still to come.
 async fn close_room(invite: &Invite, keys: &RoomKeys) -> Result<(), String> {
     let mut ws = ws_connect(&invite.relay).await?;
-    ws_send(&mut ws, &ToRelay::Close { room: invite.room }).await?;
-    let nonce = match ws_expect(&mut ws).await? {
-        FromRelay::Challenge { room, nonce } if room == invite.room => unb64(&nonce)?,
-        FromRelay::Closed => return Ok(()),
-        other => return Err(format!("relay refused close: {other:?}")),
-    };
-    let t = transcript("close", &invite.room, &nonce, &[], 0);
-    let sig = sign(&keys.invite_key, &t);
-    ws_send(&mut ws, &ToRelay::Auth { sig }).await?;
-    match ws_expect(&mut ws).await? {
+    let close = ToRelay::Close { room: invite.room };
+    match prove(&mut ws, invite, keys, &close, "close", &[]).await? {
         FromRelay::Closed => Ok(()),
         other => Err(format!("relay refused close: {other:?}")),
     }

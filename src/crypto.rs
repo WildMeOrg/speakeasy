@@ -43,7 +43,7 @@ pub struct Invite {
     pub secret: [u8; 32],
 }
 
-const INVITE_PREFIX: &str = "spk1.";
+pub const INVITE_PREFIX: &str = "spk1.";
 
 impl Invite {
     pub fn encode(&self) -> String {
@@ -82,11 +82,30 @@ pub struct RoomKeys {
     pub invite_key: SigningKey,
     info_key: [u8; 32],
     commit_key: [u8; 32],
+    /// Seals board posts. Everyone holding the invitation has it, for as
+    /// long as the room exists: a board is readable by those who come later.
+    board_key: [u8; 32],
 }
 
-pub enum Blob {
+pub enum Blob<'a> {
     GroupInfo,
     Commit,
+    /// A board post, bound to its id.
+    Post(&'a str),
+}
+
+/// Board post ids are a fixed shape, so what is signed for a board request
+/// can only be read one way.
+pub fn valid_post_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What a `board_post` signature covers in place of a session key.
+pub fn post_digest(id: &str, data: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(id.as_bytes());
+    h.update(data.as_bytes());
+    h.finalize().into()
 }
 
 impl RoomKeys {
@@ -103,6 +122,7 @@ impl RoomKeys {
             invite_key: SigningKey::from_bytes(&label("speakeasy/v1/relay-verifier")),
             info_key: label("speakeasy/v1/group-info"),
             commit_key: label("speakeasy/v1/external-commit"),
+            board_key: label("speakeasy/v1/board"),
         }
     }
 
@@ -111,17 +131,20 @@ impl RoomKeys {
     }
 
     fn blob(&self, kind: &Blob) -> (&[u8; 32], Vec<u8>) {
-        let (key, label) = match kind {
-            Blob::GroupInfo => (&self.info_key, "group-info"),
-            Blob::Commit => (&self.commit_key, "external-commit"),
+        let (key, label, id) = match kind {
+            Blob::GroupInfo => (&self.info_key, "group-info", ""),
+            Blob::Commit => (&self.commit_key, "external-commit", ""),
+            Blob::Post(id) => (&self.board_key, "board-post", *id),
         };
         let mut aad = label.as_bytes().to_vec();
         aad.extend_from_slice(self.room.as_bytes());
+        aad.extend_from_slice(id.as_bytes());
         (key, aad)
     }
 
-    /// Hide a handshake blob from the relay. External commits and group info
-    /// are public MLS messages that carry member names and keys.
+    /// Hide a blob from the relay. External commits and group info are
+    /// public MLS messages that carry member names and keys; board posts are
+    /// the members' own words.
     pub fn seal(&self, kind: Blob, plaintext: &[u8]) -> String {
         let (key, aad) = self.blob(&kind);
         let nonce: [u8; 24] = random();
@@ -214,6 +237,20 @@ mod tests {
         assert!(k.open(Blob::GroupInfo, &sealed).is_err());
         let other = RoomKeys::derive(&Uuid::new_v4(), &inv.secret);
         assert!(other.open(Blob::Commit, &sealed).is_err());
+
+        // A post opens only as a post, under its own id, in its own room.
+        let (id, other_id) = ("00112233445566ff", "00112233445566fe");
+        let post = k.seal(Blob::Post(id), b"seen this error?");
+        assert_eq!(k.open(Blob::Post(id), &post).unwrap(), b"seen this error?");
+        assert!(k.open(Blob::Post(other_id), &post).is_err());
+        assert!(k.open(Blob::Commit, &post).is_err());
+        assert!(other.open(Blob::Post(id), &post).is_err());
+        assert!(valid_post_id(id));
+        for bad in ["", "00112233445566f", "00112233445566fff", "00112233445566FF", "0011223344556 ff"] {
+            assert!(!valid_post_id(bad), "{bad:?}");
+        }
+        assert_ne!(post_digest(id, "a"), post_digest(id, "b"));
+        assert_ne!(post_digest(id, "a"), post_digest(other_id, "a"));
 
         let t = transcript("attach", &inv.room, &[1; 32], &[2; 32], 0);
         let sig = sign(&k.invite_key, &t);
